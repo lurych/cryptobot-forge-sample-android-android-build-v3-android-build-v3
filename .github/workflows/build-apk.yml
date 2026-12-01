@@ -1,0 +1,163 @@
+name: Build Android APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_repo:
+        description: Source repository as owner/name
+        required: true
+      source_ref:
+        description: Branch, tag or commit to build
+        required: true
+        default: main
+      app_name:
+        description: Application name
+        required: false
+        default: ''
+      package_id:
+        description: Package identifier
+        required: false
+        default: ''
+      version_name:
+        description: Version name
+        required: false
+        default: ''
+      min_sdk:
+        description: Minimum Android API level
+        required: false
+        default: ''
+      orientation:
+        description: portrait, landscape or any
+        required: false
+        default: ''
+      icon_colour:
+        description: Launcher icon colour as a hex value
+        required: false
+        default: ''
+      permissions:
+        description: Comma separated permission names, or a single dash for none
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Compile the app
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the build recipe
+        uses: actions/checkout@v4
+        with:
+          path: build
+
+      - name: Check out the source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.source_repo }}
+          ref: ${{ inputs.source_ref }}
+          path: source
+          fetch-depth: 1
+
+      - name: Install Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Prepare the Android SDK
+        shell: bash
+        run: |
+          set -eu
+          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          if [ ! -d "$SDK_ROOT" ]; then
+            SDK_ROOT=/usr/local/lib/android/sdk
+          fi
+          if [ ! -d "$SDK_ROOT" ]; then
+            echo "::error::No Android SDK is present on this build machine."
+            exit 1
+          fi
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "Using the Android SDK already installed at $SDK_ROOT"
+          SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          if [ -x "$SDKMANAGER" ]; then
+            yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
+            "$SDKMANAGER" "platforms;android-34" "build-tools;34.0.0" > /dev/null 2>&1 || true
+          else
+            echo "No sdkmanager found; the SDK is already complete enough to build."
+          fi
+
+      - name: Provide Gradle
+        uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: '8.7'
+
+      - name: Find the Gradle project
+        shell: bash
+        run: |
+          set -eu
+          f="$(find source -maxdepth 5 -name settings.gradle | head -n 1)"
+          if [ -z "$f" ]; then
+            f="$(find source -maxdepth 5 -name settings.gradle.kts | head -n 1)"
+          fi
+          if [ -z "$f" ]; then
+            echo "::error::No settings.gradle was found, so this project cannot be built as an Android app."
+            exit 1
+          fi
+          echo "GRADLE_ROOT=$(dirname "$f")" >> "$GITHUB_ENV"
+
+      - name: Apply the app configuration
+        shell: bash
+        env:
+          APP_NAME: ${{ inputs.app_name }}
+          PACKAGE_ID: ${{ inputs.package_id }}
+          VERSION_NAME: ${{ inputs.version_name }}
+          MIN_SDK: ${{ inputs.min_sdk }}
+          ORIENTATION: ${{ inputs.orientation }}
+          ICON_COLOUR: ${{ inputs.icon_colour }}
+          PERMISSIONS: ${{ inputs.permissions }}
+        run: python3 build/.github/scripts/configure_app.py
+
+      - name: Compile the APK
+        working-directory: ${{ env.GRADLE_ROOT }}
+        shell: bash
+        run: |
+          set -eu
+          if [ -x ./gradlew ]; then
+            chmod +x ./gradlew
+            ./gradlew assembleDebug --no-daemon --stacktrace
+          else
+            gradle assembleDebug --no-daemon --stacktrace
+          fi
+
+      - name: Check the APK is real
+        id: apk
+        shell: bash
+        run: |
+          set -eu
+          f="$(find . -type f -name '*.apk' | head -n 1)"
+          if [ -z "$f" ]; then
+            echo "::error::The compile finished but no APK file was produced."
+            exit 1
+          fi
+          cp "$f" "$RUNNER_TEMP/app.apk"
+          if ! unzip -l "$RUNNER_TEMP/app.apk" | grep -q 'AndroidManifest.xml'; then
+            echo "::error::The file that was produced is not a valid APK."
+            exit 1
+          fi
+          echo "file=$(basename "$f")" >> "$GITHUB_OUTPUT"
+          echo "size=$(stat -c%s "$RUNNER_TEMP/app.apk")" >> "$GITHUB_OUTPUT"
+          echo "::notice::APK ready: $(basename "$f")"
+
+      - name: Publish the download
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: android-build-${{ github.run_number }}
+          name: Android build ${{ github.run_number }}
+          body: Built from ${{ inputs.source_repo }} at ${{ inputs.source_ref }}.
+          files: ${{ runner.temp }}/app.apk
+          fail_on_unmatched_files: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
